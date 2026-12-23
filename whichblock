@@ -466,7 +466,7 @@ sub alias {
         return unless one($node, 'alias');
         my ($name) = grep { $_ } map { $_->{args}[-1] } $node->{name} eq 'if' ? $r->{location}{node} : $node;
         $name =~ s/^(?:=|\^~)(?=\/)//;
-        return { node => $node, name => $name, re => ($node->{args}[0] // '') =~ /^~/ };
+        return { node => $node, name => $name, re => scalar(($node->{args}[0] // '') =~ /^~/) };
     }
     return;
 }
