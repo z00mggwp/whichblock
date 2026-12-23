@@ -384,6 +384,7 @@ sub condition {
             if ($how =~ /^!?=$/) { my $right = expand($r, $with); $result = $value eq $right if defined $right }
             elsif ($how =~ /^!?~(\*?)$/) {
                 $result = matches($r, $value, regex($with, $1));
+                $r->{groups} = [] unless $result;
             }
             $result = !$result if defined $result && $how =~ /^!/;
         }
@@ -415,7 +416,8 @@ sub script {
         }
         elsif ($name eq 'rewrite') {
             my ($pattern, $to, $flag) = @args;
-            next unless matches($r, $r->{uri}, regex($pattern));
+            # A rewrite that does not match still empties $1
+            if (!matches($r, $r->{uri}, regex($pattern))) { $r->{groups} = []; next }
             my $drop = $to =~ s/\?$//;
             $flag //= '';
             my $away = $to =~ m{^(?:https?://|\$scheme)} || $flag eq 'redirect' || $flag eq 'permanent';

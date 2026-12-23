@@ -111,7 +111,7 @@ sub compare {
     return if $real eq $said;
     return if ++$wrong > 6;
     print "RESULT $what\n  nginx      $real\n  whichblock $said\n";
-    return if $wrong > 3 || $what !~ /line (\d+)/;
+    return if $wrong > 2 || $what !~ /line (\d+)/;
     my $i = $1;
     do { print "  line $i: $lines[$i - 1]\n" } until $lines[$i++] =~ /^server/;
 }
@@ -129,8 +129,8 @@ for my $n (1 .. 150) {
         my $x = $r->{result};
         my $where = $r->{location} ? $r->{location}{node}{line} : 'server';
         $kinds{ $x->{type} }++;
-        # proxy_pass with $uri sends a blank as it is, and then the server behind it says 400
-        next if $x->{type} eq 'proxy' && $x->{to} =~ / /;
+        # proxy_pass with $uri sends a blank or a % as it is, and then the server behind it says 400
+        next if $x->{type} eq 'proxy' && $x->{to} =~ / |%(?![0-9A-F]{2})/;
         my ($is, $says) = ($real->{'x-block'} // '-', $where);
         # An error of nginx itself has the headers of the place where it went wrong
         if ($x->{type} eq 'return' && $x->{code} == 500) { ($is, $says) = ($real->{code}, 500) }

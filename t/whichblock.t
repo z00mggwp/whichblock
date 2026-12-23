@@ -87,6 +87,7 @@ my $rules = 'http { map $http_x_beta $app { default old; "yes" new; ~^v\d v; } s
  location ~ ^/u/(\w+)/(.+)$ { alias /home/$1/www/$2; }
  location /in/ { internal; }
  location /shut/ { deny all; }
+ location ~ ^/lost/(.*)$ { rewrite ^/no/(.*)$ /x; return 200 "[$1]"; }
  location /round { rewrite ^ /round last; }
  location /site/ { try_files $uri /front.php?q=$uri; }
  location /name/ { try_files $uri @app; }
@@ -105,6 +106,7 @@ is answer($rules, '/pics/a.png'), 'file /data/a.png', 'alias';
 is answer($rules, '/u/joe/a/b'), 'file /home/joe/www/a/b', 'alias with a pattern';
 is answer($rules, '/in/x'), '404 not found', 'internal';
 is answer($rules, '/shut/x'), '403 forbidden', 'deny all';
+is answer($rules, '/lost/x'), '200 []', 'a rewrite that does not match empties $1';
 is answer($rules, '/round'), '500 error of the server', 'around in a circle';
 is answer($rules, '/site/x'), 'goes to php', 'try_files goes on';
 is answer($rules, '/name/x?a=1'), 'goes to http://app/name/x?a=1', 'a location with a name';
