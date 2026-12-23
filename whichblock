@@ -317,7 +317,7 @@ sub note { my ($r, $text) = @_; push @{ $r->{notes} }, $text unless grep { $_ eq
 
 sub variable {
     my ($r, $name, $depth) = @_;
-    if ($name =~ /^\d+$/) { my $text = $r->{groups}[$name] // ''; return $r->{redirects} ? escape($text) : $text }
+    if ($name =~ /^\d+$/) { my $text = $r->{groups}[$name] // ''; return $r->{redirects} ? join("?", map { escape($_) } split /\?/, $text, -1) : $text }
     return $r->{set}{$name} if exists $r->{set}{$name};
     return $r->{named}{$name} if exists $r->{named}{$name};
     my %simple = (
@@ -422,14 +422,15 @@ sub script {
             $flag //= '';
             my $away = $to =~ m{^(?:https?://|\$scheme)} || $flag eq 'redirect' || $flag eq 'permanent';
             $r->{redirects} = $away;
-            my $new = show($r, $to);
+            # Only a ? that stands in the rule starts the arguments, not one from the address
+            my ($uri, $args) = map { show($r, $_ // '') } (split /\?/, $to, 2)[0, 1];
+            my $new = $uri . ($to =~ /\?/ ? "?$args" : '');
             $r->{redirects} = 0;
             if ($away) {
-                $new .= ($new =~ /\?/ ? '&' : '?') . $r->{args} if !$drop && length $r->{args};
+                $new .= ($to =~ /\?/ ? '&' : '?') . $r->{args} if !$drop && length $r->{args};
                 return done($r, $node, { type => 'redirect', code => $flag eq 'permanent' ? 301 : 302, to => $new });
             }
             my $before = $r->{uri};
-            my ($uri, $args) = $new =~ /^([^?]*)\??(.*)$/s;
             $args = length $args ? "$args&$r->{args}" : $r->{args} if !$drop && length $r->{args};
             ($r->{uri}, $r->{args}) = ($uri, $args);
             $r->{as_sent} = 0;
@@ -523,7 +524,7 @@ sub content {
             my $uri = show($r, $option);
             my $file = file_name($r, $uri);
             push @shown, $file;
-            if ($r->{files} && ($uri =~ m{/$} ? -d $file : -f $file)) {
+            if ($r->{files} && ($option =~ m{/$} ? -d $file : -f $file)) {
                 push @{ $r->{steps} }, { kind => 'try', node => $try, show => $file, why => 'this one exists' };
                 $r->{uri} = $uri;
                 undef $last;
@@ -571,7 +572,7 @@ sub content {
         return finish($r, $path[-1] // $r->{server}, { type => 'file', to => $file, why => "nginx looks there for @names, and searches again with that name: ask for $r->{uri}" . show($r, $names[0]) });
     }
     return finish($r, $path[-1] // $r->{server}, { type => 'return', code => 405, to => '', why => "a file cannot answer $r->{method}" }) if $r->{method} !~ /^(?:GET|HEAD)$/;
-    return finish($r, $path[-1] // $r->{server}, { type => 'redirect', code => 301, to => "$r->{uri}/", why => 'it is a folder' }) if $r->{files} && -d $file;
+    return finish($r, $path[-1] // $r->{server}, { type => 'redirect', code => 301, to => escape($r->{uri}) . '/' . (length $r->{args} ? "?$r->{args}" : ''), why => 'it is a folder' }) if $r->{files} && -d $file;
     return finish($r, $path[-1] // $r->{server}, { type => 'file', to => $file, why => $r->{files} && !-e $file ? 'this file does not exist, so the answer is 404' : '' });
 }
 
