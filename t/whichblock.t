@@ -106,6 +106,7 @@ is answer($rules, '/pics/a.png'), 'file /data/a.png', 'alias';
 is answer($rules, '/u/joe/a/b'), 'file /home/joe/www/a/b', 'alias with a pattern';
 is answer($rules, '/in/x'), '404 not found', 'internal';
 is answer($rules, '/shut/x'), '403 forbidden', 'deny all';
+is answer('server { rewrite ^/old$ /new; location / { root /srv; } location /a { try_files $uri /old; } }', '/a'), 'file /srv/new', 'the rules of the server run again after try_files';
 is answer($rules, '/lost/x'), '200 []', 'a rewrite that does not match empties $1';
 is answer($rules, '/round'), '500 error of the server', 'around in a circle';
 is answer($rules, '/site/x'), 'goes to php', 'try_files goes on';

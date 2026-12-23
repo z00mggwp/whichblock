@@ -660,6 +660,10 @@ sub ask {
         ($r->{as_sent}, $r->{own_place}) = (0, 1);
         ($r->{uri}, $r->{args}) = (normal($next->{uri}, 0), $next->{args});
         push @{ $r->{steps} }, { kind => 'again', node => $next->{node}, show => $r->{uri} . (length $r->{args} ? "?$r->{args}" : ''), why => $next->{index} ? 'the index file' : '' };
+        # nginx begins again here, so the rewrite rules of the server run once more
+        ($r->{location}, $r->{path}) = (undef, [ $r->{server} ]);
+        $end = script($r, $r->{server}, undef) // '';
+        return $r if $end eq 'done';
     }
 }
 
