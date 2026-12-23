@@ -1,0 +1,755 @@
+#!/usr/bin/perl
+# whichblock: which nginx server and location block answers a URL, and why.
+# One file, only what comes with Perl. https://github.com/z00mggwp/whichblock
+# MIT License, Copyright (c) 2026 Engin Davut Berk
+use strict;
+use warnings;
+
+our $VERSION = '0.1.0';
+
+package WhichBlock;
+
+use File::Glob ();
+
+# ---- reading the configuration
+
+# Splits a file the way nginx does: words, quotes, braces, and comments only at the start of a word.
+sub parse {
+    my ($text, $file) = @_;
+    my ($line, $root) = (1, []);
+    my (@stack, @words, $start) = ();
+    my $here = $root;
+    my $fail = sub { die "$file:$line: $_[0]\n" };
+    pos($text) = 0;
+    while (pos($text) < length $text) {
+        if ($text =~ /\G([ \t\r]+|\n)/gc) { $line++ if $1 eq "\n"; next }
+        if ($text =~ /\G#[^\n]*/gc) { next }
+        $start = $line unless @words;
+        if ($text =~ /\G;/gc) {
+            $fail->('there is a ; too much') unless @words;
+            push @$here, node(\@words, $file, $start);
+            @words = ();
+        }
+        elsif ($text =~ /\G\{/gc) {
+            $fail->('there is a { without a name') unless @words;
+            my $node = node(\@words, $file, $start);
+            @words = ();
+            $node->{block} = [];
+            push @$here, $node;
+            if ($node->{name} =~ /_by_lua_block$/) { $line += skip_lua(\$text) // $fail->('this block has no end'); next }
+            push @stack, $here;
+            $here = $node->{block};
+        }
+        elsif ($text =~ /\G\}/gc) {
+            $fail->('there is a } too much') if !@stack || @words;
+            $here = pop @stack;
+        }
+        elsif ($text =~ /\G(["'])((?:\\.|(?!\1)[^\\])*)\1/gcs) {
+            my $word = $2;
+            $line += ($word =~ tr/\n//);
+            push @words, unescape($word);
+        }
+        elsif ($text =~ /\G((?:\\.|\$\{|[^\s;{\\])+)/gcs) { push @words, unescape($1) }
+        else { $fail->('this cannot be read') }
+    }
+    $fail->('a } or ; is missing at the end') if @stack || @words;
+    return $root;
+}
+
+sub node { my ($words, $file, $line) = @_; my ($name, @args) = @$words; return { name => $name, args => \@args, file => $file, line => $line } }
+
+sub unescape {
+    my ($word) = @_;
+    my %is = (t => "\t", r => "\r", n => "\n");
+    $word =~ s/\\(["'\\trn])/$is{$1} \/\/ $1/ge;
+    return $word;
+}
+
+sub skip_lua {
+    my ($text) = @_;
+    my ($depth, $lines) = (1, 0);
+    while ($$text =~ /\G(?:--\[\[.*?\]\]|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^{}"'-]+|.)/gcs) {
+        my $piece = $&;
+        $lines += ($piece =~ tr/\n//);
+        $depth++ if $piece eq '{';
+        return $lines if $piece eq '}' && !--$depth;
+    }
+    return undef;
+}
+
+# Takes the output of "nginx -T", or one file. Puts included files in their place.
+sub load {
+    my ($text, $name) = @_;
+    my (%files, $main);
+    if ($text =~ /^# configuration file .+:$/m) {
+        my @parts = split /^# configuration file (.+):\n/m, $text;
+        shift @parts;
+        $main = $parts[0];
+        while (my ($file, $body) = splice @parts, 0, 2) { $files{$file} //= $body }
+    }
+    else { ($main, %files) = ($name, $name => $text) }
+    my $disk = keys %files == 1 && $name ne '-';
+    (my $folder = $main) =~ s{[^/\\]*$}{};
+    my %tree;
+    my $read;
+    $read = sub {
+        my ($file, $depth) = @_;
+        die "$file includes itself\n" if $depth > 20;
+        my $include;
+        $include = sub {
+            my @out;
+            for my $node (@{ $_[0] }) {
+                if ($node->{name} eq 'include' && @{ $node->{args} } == 1) {
+                    my $pattern = $node->{args}[0];
+                    $pattern = $folder . $pattern unless $pattern =~ m{^(?:/|[A-Za-z]:)};
+                    my $like = glob_regex($pattern);
+                    my @found = sort grep { $_ =~ $like } keys %files;
+                    if (!@found && $disk) {
+                        for my $path (File::Glob::bsd_glob($pattern)) { next unless -f $path; $files{$path} = slurp($path); push @found, $path }
+                    }
+                    push @out, @{ $read->($_, $depth + 1) } for @found;
+                    # mime.types and the like do not matter, but a missing site does
+                    push @{ $files{''} }, "$pattern (from $node->{file}:$node->{line})" if !@found && $pattern !~ /[*?\[]/;
+                    next;
+                }
+                push @out, $node->{block} ? { %$node, block => $include->($node->{block}) } : $node;
+            }
+            return \@out;
+        };
+        return $include->($tree{$file} //= parse($files{$file}, $file));
+    };
+    $files{''} = [];
+    my $tree = $read->($main, 0);
+    my ($http) = grep { $_->{name} eq 'http' && $_->{block} } @$tree;
+    # A file from sites-available has only server blocks
+    $http //= { name => 'http', args => [], file => $main, line => 1, block => $tree };
+    return bless { http => $http, missing => $files{''}, folder => $folder }, 'WhichBlock';
+}
+
+sub slurp { my ($path) = @_; open my $in, '<', $path or die "$path: $!\n"; local $/; my $text = <$in>; return $text // '' }
+
+sub glob_regex {
+    my ($glob) = @_;
+    my $out = '';
+    while ($glob =~ /\G(?:(\*)|(\?)|(\[[^\]]+\])|(.))/gs) { $out .= defined $1 ? '[^/]*' : defined $2 ? '[^/]' : defined $3 ? $3 : quotemeta $4 }
+    return qr/^$out$/;
+}
+
+# ---- what stands in a block
+
+sub all { my ($node, $name) = @_; return grep { $_->{name} eq $name } @{ $node->{block} } }
+sub one { my ($node, $name) = @_; my @all = all($node, $name); return $all[0] }
+
+# The nearest block that says something about it, from the inside out
+sub inherited { my ($path, @names) = @_; for my $node (reverse @$path) { my @all = map { all($node, $_) } @names; return @all if @all } return }
+
+sub regex { my ($text, $any_case) = @_; my $re = eval { no re 'eval'; $any_case ? qr/$text/i : qr/$text/ }; die "This pattern cannot be read: $text\n" unless defined $re; return $re }
+
+sub listens {
+    my ($server) = @_;
+    my @out;
+    for my $listen (all($server, 'listen')) {
+        my ($where, @options) = @{ $listen->{args} };
+        next if $where =~ /^unix:/;
+        my ($ip, $port) = $where =~ /^\d+$/ ? ('*', $where) : $where =~ /^(\[.*?\]|[^:]+)(?::(\d+))?$/ ? ($1, $2 // 80) : next;
+        $ip = '*' if $ip eq '0.0.0.0';
+        $ip = '127.0.0.1' if $ip eq 'localhost';
+        push @out, { ip => $ip, port => $port, default => scalar(grep { /^default(?:_server)?$/ } @options), ssl => scalar(grep { $_ eq 'ssl' } @options) || (one($server, 'ssl') && one($server, 'ssl')->{args}[0] eq 'on') };
+    }
+    @out = ({ ip => '*', port => 80, default => 0, ssl => 0 }) unless all($server, 'listen');
+    return @out;
+}
+
+sub locations {
+    my ($node) = @_;
+    return @{ $node->{locations} //= [ map {
+        my @args = @{ $_->{args} };
+        if (@args == 1 && $args[0] =~ /^(=|\^~|~\*|~)(.+)/s) { @args = ($1, $2) }
+        my ($kind, $name) = @args > 1 ? @args : ('', $args[0]);
+        my $l = { node => $_, kind => $kind, name => $name, show => join(' ', @args) };
+        $l->{re} = regex($name, $kind eq '~*') if $kind =~ /^~/;
+        $l->{named} = 1 if $name =~ /^\@/ && !$kind;
+        # nginx adds a missing / at the end by itself, but only for these
+        $l->{adds_slash} = 1 if $name =~ m{/$} && grep { $_->{name} =~ /^(?:proxy|fastcgi|uwsgi|scgi|grpc|memcached)_pass$/ } @{ $_->{block} };
+        $l;
+    } all($node, 'location') ] };
+}
+
+# ---- the server block
+
+sub find_server {
+    my ($self, $r) = @_;
+    my @servers = all($self->{http}, 'server');
+    die "There is no server block in this configuration.\n" unless @servers;
+    my %groups;
+    my @ips;
+    for my $server (@servers) {
+        for my $listen (listens($server)) {
+            next unless $listen->{port} == $r->{port};
+            push @ips, $listen->{ip} unless $groups{ $listen->{ip} };
+            push @{ $groups{ $listen->{ip} } }, { server => $server, %$listen };
+        }
+    }
+    my ($ip) = grep { defined && $groups{$_} } $r->{ip}, '*';
+    if (!defined $ip && !defined $r->{ip} && @ips) {
+        my @four = grep { !/^\[/ } @ips;
+        die "The servers on port $r->{port} listen on several addresses: @four. Say which one the request comes in on, with --ip.\n" if @four > 1;
+        $ip = $four[0] // $ips[0];
+    }
+    if (!defined $ip) {
+        my %ports = map { $_->{port} => 1 } map { listens($_) } @servers;
+        die "No server listens on port $r->{port}" . (defined $r->{ip} ? " of $r->{ip}" : '') . '. There is: ' . join(', ', sort { $a <=> $b } keys %ports) . "\n";
+    }
+    note($r, "Some servers listen only on " . join(', ', grep { $_ ne '*' && !/^\[/ } @ips) . '. Use --ip if the request comes in there') if $ip eq '*' && !defined $r->{ip} && grep { $_ ne '*' && !/^\[/ } @ips;
+    my @group = @{ $groups{$ip} };
+    if ($r->{scheme} eq 'https' xor grep { $_->{ssl} } @group) {
+        note($r, $r->{scheme} eq 'https' ? "Port $r->{port} has no ssl in its listen line, so https does not work there" : "Port $r->{port} expects https. A request with http gets the error 400");
+    }
+    my ($default) = ((grep { $_->{default} } @group), $group[0]);
+    my ($found, $why, $length) = (undef, undef, -1);
+    my $host = $r->{host};
+    my (%seen, $rank);
+    $rank = 9;
+    for my $one (@group) {
+        for my $name (map { @{ $_->{args} } } all($one->{server}, 'server_name')) {
+            my $lower = lc $name;
+            my ($kind, $size, $hit) = (9, length $lower, undef);
+            if ($name =~ /^~(.*)/s) {
+                my $re = regex($1, 1);
+                next if $rank <= 3;
+                next unless $host =~ $re;
+                $r->{named} = {%+};
+                ($kind, $hit) = (3, "its server_name $name matches");
+            }
+            elsif ($lower =~ /^\*?(\..+)$/) {
+                my $end = $1;
+                if ($lower =~ /^\./ && $host eq substr $end, 1) { ($kind, $hit) = (0, "its server_name $name covers it") }
+                elsif (length $host > length $end && substr($host, -length $end) eq $end) { ($kind, $size, $hit) = (1, length $end, "its server_name $name covers it") }
+            }
+            elsif ($lower =~ /^(.+\.)\*$/) { ($kind, $size, $hit) = (2, length $1, "its server_name $name covers it") if length $host > length $1 && index($host, $1) == 0 }
+            elsif ($lower eq $host) { ($kind, $hit) = (0, "its server_name is $name") }
+            next unless $hit;
+            next if $kind > $rank || ($kind == $rank && $size <= $length);
+            ($rank, $length, $found, $why) = ($kind, $size, $one, $hit);
+        }
+    }
+    if (!$found) {
+        ($found, $rank) = ($default, 9);
+        $why = @group == 1 ? "it is the only one on port $r->{port}" : "no server_name fits $host, and " . ($default->{default} ? 'it is the default_server' : "it is the first one on port $r->{port}");
+    }
+    $r->{named} = {} if $rank != 3;
+    $r->{server} = $found->{server};
+    push @{ $r->{steps} }, { kind => 'server', node => $found->{server}, show => join(' ', map { @{ $_->{args} } } all($found->{server}, 'server_name')) || '(no name)', why => $why };
+}
+
+# ---- the location block
+
+# The same as ngx_http_core_find_location. Returns ok, slash (nginx adds a / to the address), prefix or nothing.
+sub find_location {
+    my ($r, $inside, $path) = @_;
+    my $uri = $r->{uri};
+    my @plain = grep { !$_->{re} && !$_->{named} } locations($inside);
+    my ($exact) = grep { $_->{kind} eq '=' && $_->{name} eq $uri } @plain;
+    if ($exact) { choose($r, $exact, $path, 'it is exactly this address'); return 'ok' }
+    my ($best) = sort { length $b->{name} <=> length $a->{name} } grep { $_->{kind} ne '=' && index($uri, $_->{name}) == 0 } @plain;
+    my $all = $best && $best->{name} eq $uri;
+    my ($slash) = $all ? () : grep { $_->{adds_slash} && $_->{name} eq "$uri/" } @plain;
+    if ($slash) { choose($r, $slash, $path, 'only the / at the end is missing, and nginx adds it'); return 'slash' }
+    my $result = '';
+    if ($best) {
+        choose($r, $best, $path, $best->{kind} eq '^~' ? 'it is the longest prefix, and ^~ stops the search' : 'it is the longest prefix');
+        $result = find_location($r, $best->{node}, [ @$path, $best->{node} ]) || 'prefix';
+        return $result if $result eq 'ok' || $result eq 'slash';
+    }
+    if (!$best || $best->{kind} ne '^~') {
+        for my $l (grep { $_->{re} } locations($inside)) {
+            next unless $uri =~ $l->{re};
+            $r->{groups} = groups($uri);
+            $r->{named}{$_} = $+{$_} for keys %+;
+            choose($r, $l, $path, $best ? 'it is the first pattern that matches, and patterns go before prefixes' : 'it is the first pattern that matches');
+            find_location($r, $l->{node}, [ @$path, $l->{node} ]);
+            return 'ok';
+        }
+    }
+    return $result;
+}
+
+sub groups { my ($text) = @_; return [ map { defined $-[$_] && defined $+[$_] ? substr($text, $-[$_], $+[$_] - $-[$_]) : '' } 0 .. $#+ ] }
+
+sub choose { my ($r, $l, $path, $why) = @_; $r->{location} = $l; $r->{path} = [ @$path, $l->{node} ]; $r->{why} = $why }
+
+# Other blocks that match too, and why nginx did not take them
+sub beaten {
+    my ($r) = @_;
+    my ($chosen, @out) = ($r->{location});
+    my %used = map { ($_ => 1) } @{ $r->{path} };
+    my $look;
+    $look = sub {
+        my ($inside, $reachable) = @_;
+        for my $l (locations($inside)) {
+            next if $l->{named};
+            my $hit = $l->{re} ? $r->{uri} =~ $l->{re} : $l->{kind} eq '=' ? $l->{name} eq $r->{uri} : index($r->{uri}, $l->{name}) == 0;
+            next unless $hit;
+            if ($used{ $l->{node} }) { $look->($l->{node}); next }
+            my $why = $l->{re} ? ($chosen->{re} ? 'matches too, but comes later' : 'would match, but is not tried') : $chosen->{re} ? 'only a prefix' : 'shorter';
+            push @out, { node => $l->{node}, show => $l->{show}, why => $why };
+        }
+    };
+    $look->($r->{server});
+    return @out;
+}
+
+# ---- variables and the rewrite module
+
+sub note { my ($r, $text) = @_; push @{ $r->{notes} }, $text unless grep { $_ eq $text } @{ $r->{notes} } }
+
+sub variable {
+    my ($r, $name, $depth) = @_;
+    return $r->{groups}[$name] // '' if $name =~ /^\d+$/;
+    return $r->{set}{$name} if exists $r->{set}{$name};
+    return $r->{named}{$name} if exists $r->{named}{$name};
+    my %simple = (
+        uri => 'uri', document_uri => 'uri', args => 'args', query_string => 'args', request_uri => 'request_uri', host => 'host', scheme => 'scheme', request_method => 'method', server_port => 'port',
+    );
+    return $r->{ $simple{$name} } if $simple{$name};
+    return length $r->{args} ? '?' : '' if $name eq 'is_args';
+    return $r->{scheme} eq 'https' ? 'on' : '' if $name eq 'https';
+    if ($name eq 'server_name') { my $all = one($r->{server}, 'server_name'); (my $first = $all ? $all->{args}[0] // '' : '') =~ s/^\*?\.//; return $first }
+    if ($name =~ /^arg_(.+)/) { my $key = $1; for (split /&/, $r->{args}) { return $1 if /^\Q$key\E=(.*)/is } return '' }
+    if ($name =~ /^cookie_(.+)/) { my $key = $1; for (split /;\s*/, $r->{headers}{cookie} // '') { return $1 if /^\Q$key\E=(.*)/s } return '' }
+    if ($name =~ /^http_(.+)/) { return $r->{headers}{ lc $1 } // '' }
+    if ($name eq 'document_root') { return document_root($r) }
+    if ($name eq 'request_filename') { return file_name($r) }
+    for my $map (all($r->{config}{http}, 'map')) {
+        next unless ($map->{args}[1] // '') eq "\$$name" && ($depth // 0) < 5;
+        my $value = expand($r, $map->{args}[0], ($depth // 0) + 1);
+        last unless defined $value;
+        my ($default, $regex, $exact) = ('');
+        for my $line (@{ $map->{block} }) {
+            my ($key, $result) = ($line->{name}, $line->{args}[0]);
+            return undef if $key eq 'hostnames' || $key eq 'include';
+            next if $key eq 'volatile';
+            if ($key eq 'default') { $default = $result; next }
+            if ($key =~ /^~(\*?)(.*)/s) { $regex //= $result if !defined $regex && $value =~ regex($2, $1) }
+            else { $key =~ s/^\\//; $exact //= $result if lc $key eq lc $value }
+        }
+        return expand($r, $exact // $regex // $default, ($depth // 0) + 1);
+    }
+    return undef;
+}
+
+# Puts the values in. Returns nothing when one of them cannot be known from here.
+sub expand {
+    my ($r, $text, $depth) = @_;
+    my $known = 1;
+    $text =~ s/\$(?:\{(\w+)\}|(\w+))/my $name = $1 \/\/ $2; my $value = variable($r, $name =~ m{^(\d)} ? $1 : $name, $depth); if (!defined $value) { $known = 0; $r->{unknown}{$name} = 1; $value = "\$$name" } ($name =~ m{^\d(.+)}s ? $value . $1 : $value)/ge;
+    $r->{last_text} = $text;
+    return $known ? $text : undef;
+}
+
+sub show { my ($r, $text) = @_; my $value = expand($r, $text); return defined $value ? $value : $r->{last_text} }
+
+sub condition {
+    my ($r, $node) = @_;
+    my $text = join ' ', @{ $node->{args} };
+    my @words = @{ $node->{args} };
+    $words[0] =~ s/^\(// or return;
+    shift @words unless length $words[0];
+    $words[-1] =~ s/\)$//;
+    pop @words if @words > 1 && !length $words[-1] && $node->{args}[-1] eq ')';
+    my $result;
+    if (@words == 1) { my $value = expand($r, $words[0]); $result = $value ne '' && $value ne '0' if defined $value }
+    elsif ($words[0] =~ /^!?-([fdex])$/) {
+        my ($test, $path) = ($words[0], expand($r, $words[1]));
+        if ($r->{files} && defined $path) { my %is = (f => -f $path, d => -d $path, e => -e $path, x => -x $path); $result = !!$is{ substr $test, -1 }; $result = !$result if $test =~ /^!/ }
+        else { note($r, "if $text depends on the files of the server. Taken as not true"); return 0 }
+    }
+    else {
+        my ($var, $how, $with) = @words;
+        my $value = expand($r, $var);
+        $with //= '';
+        if (defined $value) {
+            if ($how =~ /^!?=$/) { my $right = expand($r, $with); $result = $value eq $right if defined $right }
+            elsif ($how =~ /^!?~(\*?)$/) {
+                $result = $value =~ regex($with, $1);
+                if ($result) { $r->{groups} = groups($value); $r->{named}{$_} = $+{$_} for keys %+ }
+            }
+            $result = !$result if defined $result && $how =~ /^!/;
+        }
+    }
+    return $result if defined $result;
+    note($r, "if $text depends on something that is not known here. Taken as not true");
+    return 0;
+}
+
+# Runs set, if, rewrite, return and break. Returns what ends the request, or nothing.
+sub script {
+    my ($r, $block, $path) = @_;
+    for my $node (@{ $block->{block} }) {
+        my ($name, @args) = ($node->{name}, @{ $node->{args} });
+        if ($name eq 'break') { return 'break' }
+        elsif ($name eq 'set') { (my $key = $args[0]) =~ s/^\$//; $r->{set}{$key} = show($r, $args[1]) }
+        elsif ($name eq 'if') {
+            next unless condition($r, $node);
+            push @{ $r->{steps} }, { kind => 'if', node => $node, show => join(' ', @args), why => 'this is true' };
+            my $end = script($r, $node, $path);
+            # From here on, what stands in the if counts before the location
+            push @$path, $node if $path;
+            return $end if $end;
+        }
+        elsif ($name eq 'return') {
+            my ($code, $text) = @args;
+            ($code, $text) = (302, $code) if $code !~ /^\d+$/;
+            return done($r, $node, $code =~ /^30[12378]$/ && defined $text ? { type => 'redirect', code => $code, to => show($r, $text) } : { type => 'return', code => $code, to => defined $text ? show($r, $text) : '' });
+        }
+        elsif ($name eq 'rewrite') {
+            my ($pattern, $to, $flag) = @args;
+            next unless $r->{uri} =~ regex($pattern);
+            $r->{groups} = groups($r->{uri});
+            $r->{named}{$_} = $+{$_} for keys %+;
+            my $drop = $to =~ s/\?$//;
+            my $new = show($r, $to);
+            $flag //= '';
+            if ($to =~ m{^(?:https?://|\$scheme)} || $flag eq 'redirect' || $flag eq 'permanent') {
+                $new .= ($new =~ /\?/ ? '&' : '?') . $r->{args} if !$drop && length $r->{args};
+                return done($r, $node, { type => 'redirect', code => $flag eq 'permanent' ? 301 : 302, to => $new });
+            }
+            my $before = $r->{uri};
+            my ($uri, $args) = $new =~ /^([^?]*)\??(.*)$/s;
+            $args = length $args ? "$args&$r->{args}" : $r->{args} if !$drop && length $r->{args};
+            ($r->{uri}, $r->{args}) = ($uri, $args);
+            $r->{as_sent} = 0;
+            push @{ $r->{steps} }, { kind => 'rewrite', node => $node, show => "$before becomes $uri" . (length $args ? "?$args" : '') };
+            if ($flag eq 'break') { $r->{own_place} = 0; $r->{changed} = 0; return 'break' }
+            $r->{changed} = 1;
+            return 'last' if $flag eq 'last';
+        }
+    }
+    return;
+}
+
+sub done { my ($r, $node, $result) = @_; $r->{result} = { %$result, node => $node }; return 'done' }
+
+# ---- what the location does with it
+
+sub document_root {
+    my ($r) = @_;
+    my ($alias) = inherited([ $r->{path}[-1] // $r->{server} ], 'alias');
+    return show($r, $alias->{args}[0]) if $alias;
+    my ($root) = inherited([ $r->{config}{http}, @{ $r->{path} } ], 'root');
+    return $root ? show($r, $root->{args}[0]) : 'html';
+}
+
+sub file_name {
+    my ($r, $uri) = @_;
+    $uri //= $r->{uri};
+    my @inside = @{ $r->{path} };
+    pop @inside while @inside && $inside[-1]{name} eq 'if' && !one($inside[-1], 'alias');
+    if (my $alias = @inside && one($inside[-1], 'alias')) {
+        my $to = show($r, $alias->{args}[0]);
+        return $to if $r->{location} && $r->{location}{re};
+        return $to . substr $uri, length $r->{location}{name};
+    }
+    (my $root = document_root($r)) =~ s{/$}{};
+    return $root . $uri;
+}
+
+sub escape { my ($text) = @_; $text =~ s/([\x00-\x20"#%<>?\\^`{|}\x7f-\xff])/sprintf '%%%02X', ord $1/ge; return $text }
+
+sub upstream_address {
+    my ($r, $pass) = @_;
+    my ($to) = @{ $pass->{args} };
+    my $changes = $to =~ /\$/;
+    $to = show($r, $to);
+    my ($base, $path) = $to =~ m{^(\w+://unix:[^:]+:)(.*)$}s ? ($1, $2) : $to =~ m{^(\w+://[^/?]*)(.*)$}s ? ($1, $2) : ($to, '');
+    my $query = length $r->{args} ? "?$r->{args}" : '';
+    my ($uri, $why);
+    if ($changes && length $path) { ($uri, $why) = ($path, 'proxy_pass has variables, so nginx sends exactly this path') }
+    elsif (!length $path && $r->{as_sent}) { ($uri, $why) = ($r->{request_uri}, 'proxy_pass has no path, so the address stays as it is') }
+    elsif (!length $path || !$r->{own_place}) { ($uri, $why) = (escape($r->{uri}) . $query, 'the address after the rewrite') }
+    else {
+        my $cut = $r->{location}{name};
+        ($uri, $why) = ($path . escape(substr $r->{uri}, length $cut) . $query, "proxy_pass has a path: $path takes the place of $cut");
+        note($r, "The path of proxy_pass and the one of the location do not both end with /. That is why the address looks like this") if ($path =~ m{/$} xor $cut =~ m{/$}) && $r->{location}{kind} ne '=' && $r->{uri} ne $cut;
+    }
+    my ($name) = $base =~ m{//([^/:]+)$};
+    my ($group) = grep { ($_->{args}[0] // '') eq ($name // '') } all($r->{config}{http}, 'upstream');
+    $why .= '. ' . $name . ' is ' . join(', ', map { $_->{args}[0] } all($group, 'server')) if $group;
+    return ($base . $uri, $why);
+}
+
+sub content {
+    my ($r) = @_;
+    my @path = @{ $r->{path} };
+    my @near = ($path[-1] // $r->{server});
+    # An if takes over what the location does
+    unshift @near, $path[ -1 - @near ] while @near < @path && $near[0]{name} eq 'if';
+
+    my ($rule) = inherited([ $r->{config}{http}, @path ], 'allow', 'deny');
+    if ($rule) {
+        my @rules = grep { $_->{name} =~ /^(?:allow|deny)$/ } map { @{ $_->{block} } } grep { my $n = $_; grep { $_ == $rule } @{ $n->{block} } } $r->{config}{http}, @path;
+        if ($rules[0]{name} eq 'deny' && $rules[0]{args}[0] eq 'all') { return finish($r, $rules[0], { type => 'return', code => 403, to => '', why => 'nobody may see this' }) }
+        note($r, "Only some addresses get in: $rules[0]{name} $rules[0]{args}[0] and so on, $rules[0]{file}:$rules[0]{line}");
+    }
+
+    my ($try) = map { one($_, 'try_files') } reverse @near;
+    if ($try && !$r->{tried}{$try}++) {
+        my @options = @{ $try->{args} };
+        my $last = pop @options;
+        my @shown;
+        for my $option (@options) {
+            my $uri = show($r, $option);
+            my $file = file_name($r, $uri);
+            push @shown, $file;
+            if ($r->{files} && ($uri =~ m{/$} ? -d $file : -f $file)) {
+                push @{ $r->{steps} }, { kind => 'try', node => $try, show => $file, why => 'this one exists' };
+                $r->{uri} = $uri;
+                undef $last;
+                last;
+            }
+        }
+        if (defined $last) {
+            push @{ $r->{steps} }, { kind => 'try', node => $try, show => join(', ', @shown), why => $r->{files} ? 'none of them exists' : 'the first that exists is the answer. If none does:' };
+            return finish($r, $try, { type => 'return', code => $1, to => '', why => '' }) if $last =~ /^=(\d+)$/;
+            if ($last =~ /^\@/) { return { at => $last, node => $try } }
+            my $new = show($r, $last);
+            my ($uri, $args) = $new =~ /^([^?]*)\??(.*)$/s;
+            return { uri => $uri, args => $args, node => $try };
+        }
+    }
+
+    for my $block (reverse @near) {
+        # The last one in a block wins
+        for my $node (reverse @{ $block->{block} }) {
+            if ($node->{name} eq 'proxy_pass') { my ($to, $why) = upstream_address($r, $node); return finish($r, $node, { type => 'proxy', to => $to, why => $why }) }
+            if ($node->{name} =~ /^(fastcgi|uwsgi|scgi|grpc|memcached)_pass$/) {
+                my ($to, $why) = (show($r, $node->{args}[0]), '');
+                my ($script) = grep { $_->{args}[0] eq 'SCRIPT_FILENAME' } inherited([ $r->{config}{http}, @path ], 'fastcgi_param');
+                if ($1 eq 'fastcgi' && $script) {
+                    my $name = $r->{uri};
+                    my ($split) = inherited([ $r->{config}{http}, @path ], 'fastcgi_split_path_info');
+                    $name = $1 if $split && $name =~ regex($split->{args}[0]) && defined $1;
+                    my ($index) = inherited([ $r->{config}{http}, @path ], 'fastcgi_index');
+                    $name .= $index->{args}[0] if $index && $name =~ m{/$};
+                    local $r->{set}{fastcgi_script_name} = $name;
+                    $why = 'it runs ' . show($r, $script->{args}[1]);
+                }
+                return finish($r, $node, { type => 'pass', to => $to, why => $why });
+            }
+            if ($node->{name} =~ /^(?:stub_status|empty_gif|flv|mp4|perl|js_content|content_by_lua(?:_block|_file)?)$/) { return finish($r, $node, { type => 'other', to => $node->{name}, why => '' }) }
+        }
+    }
+
+    my $file = file_name($r);
+    if ($r->{uri} =~ m{/$}) {
+        my @names = map { @{ $_->{args} } } inherited([ $r->{config}{http}, @path ], 'index');
+        @names = ('index.html') unless @names;
+        if ($r->{files}) { for my $name (@names) { my $shown = show($r, $name); return { uri => $shown =~ m{^/} ? $shown : $r->{uri} . $shown, args => $r->{args}, node => $path[-1] // $r->{server}, index => 1 } if -f "$file$shown" } }
+        return finish($r, $path[-1] // $r->{server}, { type => 'file', to => $file, why => "nginx looks there for @names, and searches again with that name: ask for $r->{uri}" . show($r, $names[0]) });
+    }
+    return finish($r, $path[-1] // $r->{server}, { type => 'return', code => 405, to => '', why => "a file cannot answer $r->{method}" }) if $r->{method} !~ /^(?:GET|HEAD)$/;
+    return finish($r, $path[-1] // $r->{server}, { type => 'redirect', code => 301, to => "$r->{uri}/", why => 'it is a folder' }) if $r->{files} && -d $file;
+    return finish($r, $path[-1] // $r->{server}, { type => 'file', to => $file, why => $r->{files} && !-e $file ? 'this file does not exist, so the answer is 404' : '' });
+}
+
+sub finish { my ($r, $node, $result) = @_; done($r, $node, $result); return }
+
+# ---- one request
+
+# Decodes %41 and takes out //, /./ and /../ like nginx does before it looks for a location
+sub normal {
+    my ($path, $merge) = @_;
+    die "The address must begin with /\n" unless $path =~ m{^/};
+    die "nginx answers 400, because there is a % without a number.\n" if $path =~ /%(?![0-9A-Fa-f]{2})|%00/;
+    $path =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
+    $path =~ s{//+}{/}g if $merge;
+    my @out;
+    my @parts = split m{/}, substr($path, 1), -1;
+    while (@parts) {
+        my $part = shift @parts;
+        if ($part eq '.' || $part eq '..') {
+            if ($part eq '..') { die "nginx answers 400, because .. leaves the site.\n" unless @out; pop @out }
+            push @out, '' unless @parts;
+        }
+        else { push @out, $part }
+    }
+    return '/' . join '/', @out;
+}
+
+sub ask {
+    my ($self, %request) = @_;
+    my $url = $request{url};
+    $url = "http://$url" if $url !~ m{^\w+://} && $url !~ m{^/};
+    my ($scheme, $host, $port, $rest) = $url =~ m{^(?:(https?)://(\[[^\]]*\]|[^/:?#]*)(?::(\d+))?)?(.*)$}si or die "This is not an address of a website: $url\n";
+    $scheme = lc($scheme // 'http');
+    $rest =~ s/#.*//s;
+    $rest = "/$rest" if $rest !~ m{^/};
+    my %headers = map { (my $key = lc $_) =~ tr/-/_/; ($key => $request{headers}{$_}) } keys %{ $request{headers} // {} };
+    $host = lc($host // '');
+    $host =~ s/\.$//;
+    my $usual = $scheme eq 'https' ? 443 : 80;
+    my $r = {
+        config => $self, steps => [], notes => [], set => {}, named => {}, groups => [], unknown => {}, tried => {}, path => [], location => undef,
+        scheme => $scheme, host => $host, port => $port // $usual, ip => $request{ip}, method => uc($request{method} // 'GET'), files => $request{files},
+        request_uri => $rest, headers => { host => $host . (defined $port && $port != $usual ? ":$port" : ''), %headers }, as_sent => 1, own_place => 1,
+    };
+    $r->{host} = lc($headers{host} =~ s/:\d+$//r) if defined $headers{host};
+    find_server($self, $r);
+    my ($merge) = inherited([ $self->{http}, $r->{server} ], 'merge_slashes');
+    ($r->{uri}, $r->{args}) = $rest =~ /^([^?]*)\??(.*)$/s;
+    $r->{uri} = normal($r->{uri}, !$merge || $merge->{args}[0] ne 'off');
+
+    my $end = script($r, $r->{server}, undef) // '';
+    return $r if $end eq 'done';
+    my ($jumps, $inside, $at) = (0, 0, undef);
+    while (1) {
+        if (++$jumps > 11) { finish($r, $r->{server}, { type => 'return', code => 500, to => '', why => 'the rules send the request around in a circle' }); return $r }
+        ($r->{location}, $r->{path}, $r->{changed}, $r->{own_place}) = (undef, [ $r->{server} ], 0, 1);
+        my $found;
+        if (defined $at) {
+            my ($l) = grep { $_->{named} && $_->{name} eq $at } locations($r->{server});
+            if (!$l) { finish($r, $r->{server}, { type => 'return', code => 500, to => '', why => "there is no location $at" }); return $r }
+            choose($r, $l, [ $r->{server} ], 'try_files sends it here');
+            $found = 'ok';
+            undef $at;
+        }
+        else { $found = find_location($r, $r->{server}, [ $r->{server} ]) }
+        if (my $l = $r->{location}) {
+            push @{ $r->{steps} }, { kind => 'location', node => $l->{node}, show => $l->{show}, why => $r->{why}, beaten => $l->{named} ? [] : [ beaten($r) ] };
+        }
+        else { push @{ $r->{steps} }, { kind => 'location', node => $r->{server}, show => '(none)', why => 'no location matches, so the server block itself answers' } }
+        if ($found eq 'slash') { finish($r, $r->{location}{node}, { type => 'redirect', code => 301, to => escape($r->{uri}) . '/' . (length $r->{args} ? "?$r->{args}" : ''), why => '' }); return $r }
+        if (!$inside && $r->{location} && grep { one($_, 'internal') } $r->{path}[-1]) { finish($r, one($r->{path}[-1], 'internal'), { type => 'return', code => 404, to => '', why => 'this location is internal: only nginx itself may go there' }); return $r }
+        if ($r->{location}) {
+            $end = script($r, $r->{location}{node}, $r->{path}) // '';
+            for my $l (grep { $_ ne $r->{location}{node} && $_ ne $r->{server} && $_->{name} eq 'location' } @{ $r->{path} }) {
+                note($r, "The rewrite rules of $l->{file}:$l->{line} do not run, because a location inside it answers") if grep { $_->{name} =~ /^(?:rewrite|return|if)$/ } @{ $l->{block} };
+            }
+            return $r if $end eq 'done';
+            if ($r->{changed}) { $r->{changed} = 0; next }
+        }
+        my $next = content($r) or return $r;
+        ($inside, $r->{as_sent}) = (1, 0);
+        if (exists $next->{at}) { $at = $next->{at}; next }
+        ($r->{uri}, $r->{args}) = (normal($next->{uri}, 0), $next->{args});
+        push @{ $r->{steps} }, { kind => 'again', node => $next->{node}, show => $r->{uri} . (length $r->{args} ? "?$r->{args}" : ''), why => $next->{index} ? 'the index file' : '' };
+    }
+}
+
+# ---- the words
+
+my %codes = (301 => 'moved for good', 302 => 'moved for now', 403 => 'forbidden', 404 => 'not found', 405 => 'method not allowed', 444 => 'nginx hangs up without an answer', 500 => 'error of the server');
+
+sub result {
+    my ($r) = @_;
+    my $x = $r->{result};
+    return ("$x->{code}", 'to ' . $x->{to}) if $x->{type} eq 'redirect';
+    return ("$x->{code}", length $x->{to} ? $x->{to} : $codes{ $x->{code} } // '') if $x->{type} eq 'return';
+    return ({ proxy => 'goes to', pass => 'goes to', file => 'file', other => 'answer' }->{ $x->{type} }, $x->{to});
+}
+
+sub report {
+    my ($r, $colour) = @_;
+    my %c = $colour ? (b => "\e[1m", d => "\e[2m", g => "\e[32m", y => "\e[33m", 0 => "\e[0m") : map { $_ => '' } qw(b d g y 0);
+    my $out = '';
+    my $line = sub {
+        my ($label, $text, $node, $why, $tone) = @_;
+        my $at = $node ? "$node->{file}:$node->{line}" : '';
+        (my $flat = $text) =~ s/\n/\\n/g;
+        $flat = substr($flat, 0, 200) . '...' if length $flat > 200;
+        $out .= sprintf "%s%-10s%s%s%s%s%s\n", $c{b}, $label, $c{0}, $tone // '', $flat, $c{0}, length $at ? ' ' x (length $flat < 38 ? 40 - length $flat : 2) . $c{d} . $at . $c{0} : '';
+        $out .= ' ' x 10 . $why . "\n" if length($why // '');
+    };
+    my %label = (server => 'server', location => 'location', if => 'if', rewrite => 'rewrite', try => 'try_files', again => 'then');
+    for my $step (@{ $r->{steps} }) {
+        $out .= "\n" if $out;
+        $line->($label{ $step->{kind} }, $step->{show}, $step->{node}, $step->{why}, $c{b});
+        for my $other (@{ $step->{beaten} // [] }) { $out .= sprintf "%10s%snot %-34s  %-28s  %s:%d%s\n", '', $c{d}, $other->{show}, $other->{why}, $other->{node}{file}, $other->{node}{line}, $c{0} }
+    }
+    my ($label, $text) = result($r);
+    $out .= "\n";
+    $line->($label, $text, $r->{result}{node}, $r->{result}{why}, $c{g});
+    my @unknown = sort keys %{ $r->{unknown} };
+    note($r, 'Not known from here: ' . join ', ', map { "\$$_" } @unknown) if @unknown;
+    $out .= "\n" if @{ $r->{notes} };
+    $out .= "$c{y}note$c{0}      $_.\n" for @{ $r->{notes} };
+    return $out;
+}
+
+# For scripts: the lines of server and location, and the result
+sub brief {
+    my ($r) = @_;
+    my ($label, $text) = result($r);
+    my ($server) = grep { $_->{kind} eq 'server' } @{ $r->{steps} };
+    my ($location) = reverse grep { $_->{kind} eq 'location' } @{ $r->{steps} };
+    return join("\t", map({ $_ ? "$_->{node}{file}:$_->{node}{line}" : '-' } $server, $location), $label, $text) . "\n";
+}
+
+package main;
+
+sub usage {
+    return <<'TEXT';
+whichblock: which nginx server and location block answers a URL, and why
+
+  sudo whichblock https://example.com/api/users
+  nginx -T | whichblock - https://example.com/api/users
+  whichblock -c nginx.conf http://localhost/
+
+  -c FILE             read this file and what it includes, instead of asking nginx
+  -X METHOD           the request is POST, PUT ... instead of GET
+  -H 'Name: value'    the request has this header
+  --ip ADDRESS        the address of the server that the request comes in on
+  --files, --no-files look which files exist. On by itself when it asks nginx
+  --short             one line for scripts: server, location, answer
+  --version
+
+It sends no request, and changes nothing. Ends with 0, or with 2 when it cannot answer.
+TEXT
+}
+
+sub main {
+    my @args = @_;
+    my (%o, @urls, %headers);
+    while (defined(my $arg = shift @args)) {
+        if ($arg =~ /^(?:-h|--help)$/) { print usage(); return 0 }
+        elsif ($arg eq '--version') { print "whichblock $main::VERSION\n"; return 0 }
+        elsif ($arg =~ /^--(short|files|no-files)$/) { $o{$1} = 1 }
+        elsif ($arg =~ /^(?:-c|-X|-H|--ip)$/) {
+            my $value = shift @args;
+            die "$arg needs something behind it\n" unless defined $value;
+            if ($arg eq '-H') { $value =~ /^([^:\s]+):\s*(.*)$/s or die "A header looks like this: 'Name: value'\n"; $headers{$1} = $2 }
+            else { $o{$arg} = $value }
+        }
+        elsif ($arg eq '-') { $o{'-c'} = '-' }
+        elsif ($arg =~ /^-/) { die "There is no option $arg. Try --help\n" }
+        else { push @urls, $arg }
+    }
+    if (!@urls) { print STDERR usage(); return 2 }
+    my ($text, $name, $live);
+    if (!defined $o{'-c'}) {
+        $text = `nginx -T 2>&1`;
+        die "nginx does not run here. Give the configuration with -c FILE.\n" if !defined $text || $? == -1 || $? >> 8 == 127;
+        die "nginx does not accept its configuration, or you need sudo:\n" . join('', map { "  $_\n" } grep { /\[(?:emerg|alert|crit)\]/ } split /\n/, $text) if $?;
+        ($name, $live) = ('nginx.conf', 1);
+    }
+    elsif ($o{'-c'} eq '-') { local $/; $text = <STDIN> // ''; $name = '-' }
+    else { $name = $o{'-c'}; $text = WhichBlock::slurp($name) }
+    my $config = WhichBlock::load($text, $name);
+    print STDERR "whichblock: $_ is missing\n" for @{ $config->{missing} };
+    my $n = 0;
+    for my $url (@urls) {
+        my $r = $config->ask(url => $url, method => $o{'-X'}, headers => \%headers, ip => $o{'--ip'}, files => $o{files} || ($live && !$o{'no-files'}));
+        if ($o{short}) { print WhichBlock::brief($r); next }
+        print "\n" if $n++;
+        print "$url\n\n" if @urls > 1;
+        print WhichBlock::report($r, -t STDOUT && !$ENV{NO_COLOR});
+    }
+    return 0;
+}
+
+if (!caller) {
+    my $code = eval { main(@ARGV) };
+    if (!defined $code) { print STDERR "whichblock: $@"; $code = 2 }
+    exit $code;
+}
+1;

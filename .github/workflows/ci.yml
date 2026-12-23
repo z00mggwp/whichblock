@@ -1,0 +1,48 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+permissions: { contents: read }
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-22.04, ubuntu-24.04, windows-latest] }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: prove t
+        shell: bash
+  nginx:
+    strategy:
+      fail-fast: false
+      matrix: { image: ["nginx:1.18", "nginx:1.24", "nginx:latest"] }
+    name: like ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: { image: "${{ matrix.image }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - run: nginx -v; perl -v | sed -n 2p
+      - run: |
+          for seed in 1 2 3 4 5 6 7 8 9 10; do perl t/real.pl nginx $seed || bad=1; sleep 0.5; done
+          [ -z "$bad" ]
+      - name: Ask the nginx that is installed here
+        run: |
+          nginx
+          ./whichblock http://localhost/
+          ./whichblock --short http://localhost/ | grep '/usr/share/nginx/html/index.html'
+          ./whichblock --short http://localhost/nothing | grep 'default.conf'
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, nginx]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          grep -q "VERSION = '${GITHUB_REF_NAME#v}'" whichblock
+          sha256sum whichblock > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" whichblock SHA256SUMS --title "$GITHUB_REF_NAME" --notes "$(awk '/^## /{n++} n==1 && !/^## /' CHANGELOG.md)"
