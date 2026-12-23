@@ -317,7 +317,7 @@ sub note { my ($r, $text) = @_; push @{ $r->{notes} }, $text unless grep { $_ eq
 
 sub variable {
     my ($r, $name, $depth) = @_;
-    return $r->{groups}[$name] // '' if $name =~ /^\d+$/;
+    if ($name =~ /^\d+$/) { my $text = $r->{groups}[$name] // ''; return $r->{redirects} ? escape($text) : $text }
     return $r->{set}{$name} if exists $r->{set}{$name};
     return $r->{named}{$name} if exists $r->{named}{$name};
     my %simple = (
@@ -417,9 +417,12 @@ sub script {
             my ($pattern, $to, $flag) = @args;
             next unless matches($r, $r->{uri}, regex($pattern));
             my $drop = $to =~ s/\?$//;
-            my $new = show($r, $to);
             $flag //= '';
-            if ($to =~ m{^(?:https?://|\$scheme)} || $flag eq 'redirect' || $flag eq 'permanent') {
+            my $away = $to =~ m{^(?:https?://|\$scheme)} || $flag eq 'redirect' || $flag eq 'permanent';
+            $r->{redirects} = $away;
+            my $new = show($r, $to);
+            $r->{redirects} = 0;
+            if ($away) {
                 $new .= ($new =~ /\?/ ? '&' : '?') . $r->{args} if !$drop && length $r->{args};
                 return done($r, $node, { type => 'redirect', code => $flag eq 'permanent' ? 301 : 302, to => $new });
             }
@@ -623,7 +626,7 @@ sub ask {
     my ($jumps, $inside, $at) = (0, 0, undef);
     while (1) {
         if (++$jumps > 11) { finish($r, $r->{server}, { type => 'return', code => 500, to => '', why => 'the rules send the request around in a circle' }); return $r }
-        ($r->{location}, $r->{path}, $r->{changed}, $r->{own_place}) = (undef, [ $r->{server} ], 0, 1);
+        ($r->{location}, $r->{path}, $r->{changed}) = (undef, [ $r->{server} ], 0);
         my $found;
         if (defined $at) {
             my ($l) = grep { $_->{named} && $_->{name} eq $at } locations($r->{server});
@@ -648,8 +651,9 @@ sub ask {
             if ($r->{changed}) { $r->{changed} = 0; next }
         }
         my $next = content($r) or return $r;
-        ($inside, $r->{as_sent}) = (1, 0);
+        $inside = 1;
         if (exists $next->{at}) { $at = $next->{at}; next }
+        ($r->{as_sent}, $r->{own_place}) = (0, 1);
         ($r->{uri}, $r->{args}) = (normal($next->{uri}, 0), $next->{args});
         push @{ $r->{steps} }, { kind => 'again', node => $next->{node}, show => $r->{uri} . (length $r->{args} ? "?$r->{args}" : ''), why => $next->{index} ? 'the index file' : '' };
     }
