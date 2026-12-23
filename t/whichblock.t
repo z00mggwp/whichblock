@@ -145,7 +145,7 @@ for (['nginx.conf', 'http { include conf.d/*.conf; include gone.conf; }'], ['con
 my $disk = WhichBlock::load(WhichBlock::slurp("$dir/nginx.conf"), "$dir/nginx.conf");
 is scalar(@{ $disk->{missing} }), 1, 'says which file is missing';
 is join(' ', WhichBlock::result($disk->ask(url => '/shop', files => 1))), "file $dir/index.html", 'looks for the files';
-is join(' ', WhichBlock::result($disk->ask(url => '/', files => 1))), "file $dir//index.html", 'finds the index. nginx puts two slashes there as well';
+is join(' ', WhichBlock::result($disk->ask(url => '/', files => 1))), "file $dir/index.html", 'finds the index';
 is answer('server { location / { rewrite ^/a(.*)$ /b$1; root /srv; } }', '/a%3Fb'), 'file /srv/b?b', 'a ? from the address starts no arguments';
 
 done_testing;

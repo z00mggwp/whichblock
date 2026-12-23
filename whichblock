@@ -516,7 +516,8 @@ sub content {
     }
 
     my ($try) = map { one($_, 'try_files') } reverse @near;
-    if ($try && !$r->{tried}{$try}++) {
+    # Without looking at the files, the one that try_files ended with has to be there. Or nobody would write it
+    if ($try && ($r->{files} || !$r->{tried}{$try}++)) {
         my @options = @{ $try->{args} };
         my $last = pop @options;
         my @shown;
@@ -526,7 +527,7 @@ sub content {
             push @shown, $file;
             if ($r->{files} && ($option =~ m{/$} ? -d $file : -f $file)) {
                 push @{ $r->{steps} }, { kind => 'try', node => $try, show => $file, why => 'this one exists' };
-                $r->{uri} = $uri;
+                ($r->{uri} = $uri) =~ s{(?<=.)/$}{} if $option =~ m{/$};
                 undef $last;
                 last;
             }
