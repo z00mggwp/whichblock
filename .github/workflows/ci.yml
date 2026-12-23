@@ -26,8 +26,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: nginx -v; perl -v | sed -n 2p
       - run: |
-          for seed in 1 2 3 4 5 6 7 8 9 10; do perl t/real.pl nginx $seed || bad=1; sleep 0.5; done
-          [ -z "$bad" ]
+          for seed in 1 2 3 4 5 6 7 8 9 10; do (perl t/real.pl nginx $seed > $seed.log 2>&1 || touch bad) & done; wait
+          cat *.log; [ ! -e bad ]
       - name: Ask the nginx that is installed here
         run: |
           nginx

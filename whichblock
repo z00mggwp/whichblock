@@ -254,6 +254,7 @@ sub find_server {
     }
     $r->{named} = {} if $rank != 3;
     $r->{server} = $found->{server};
+    $r->{default} = $default->{server};
     push @{ $r->{steps} }, { kind => 'server', node => $found->{server}, show => join(' ', map { @{ $_->{args} } } all($found->{server}, 'server_name')) || '(no name)', why => $why };
 }
 
@@ -442,24 +443,32 @@ sub done { my ($r, $node, $result) = @_; $r->{result} = { %$result, node => $nod
 
 sub document_root {
     my ($r) = @_;
-    my ($alias) = inherited([ $r->{path}[-1] // $r->{server} ], 'alias');
-    return show($r, $alias->{args}[0]) if $alias;
-    my ($root) = inherited([ $r->{config}{http}, @{ $r->{path} } ], 'root');
+    my ($root) = inherited([ $r->{config}{http}, $r->{server}, @{ $r->{path} } ], 'root', 'alias');
     return $root ? show($r, $root->{args}[0]) : 'html';
 }
 
 sub file_name {
     my ($r, $uri) = @_;
     $uri //= $r->{uri};
-    my @inside = @{ $r->{path} };
-    pop @inside while @inside && $inside[-1]{name} eq 'if' && !one($inside[-1], 'alias');
-    if (my $alias = @inside && one($inside[-1], 'alias')) {
-        my $to = show($r, $alias->{args}[0]);
-        return $to if $r->{location} && $r->{location}{re};
-        return $to . substr $uri, length $r->{location}{name};
-    }
-    (my $root = document_root($r)) =~ s{/$}{};
+    my $root = document_root($r);
+    my $alias = alias($r);
+    return $root if $alias && $alias->{node}{name} eq 'location' && $alias->{re};
+    return $root . substr $uri, length $alias->{name} if $alias && length $uri >= length $alias->{name};
+    $root =~ s{/$}{};
     return $root . $uri;
+}
+
+# The location with the alias that counts here. A block inside takes it from the one around it.
+sub alias {
+    my ($r) = @_;
+    for my $node (reverse @{ $r->{path} }) {
+        next unless one($node, 'root') || one($node, 'alias');
+        return unless one($node, 'alias');
+        my ($name) = grep { $_ } map { $_->{args}[-1] } $node->{name} eq 'if' ? $r->{location}{node} : $node;
+        $name =~ s/^(?:=|\^~)(?=\/)//;
+        return { node => $node, name => $name, re => ($node->{args}[0] // '') =~ /^~/ };
+    }
+    return;
 }
 
 sub escape { my ($text) = @_; $text =~ s/([\x00-\x20"#%<>?\\^`{|}\x7f-\xff])/sprintf '%%%02X', ord $1/ge; return $text }
@@ -548,6 +557,7 @@ sub content {
         }
     }
 
+    return finish($r, alias($r)->{node}, { type => 'return', code => 500, to => '', why => 'alias does not work after a rewrite with break' }) if !$r->{own_place} && alias($r);
     my $file = file_name($r);
     if ($r->{uri} =~ m{/$}) {
         my @names = map { @{ $_->{args} } } inherited([ $r->{config}{http}, @path ], 'index');
@@ -603,7 +613,8 @@ sub ask {
     };
     $r->{host} = lc($headers{host} =~ s/:\d+$//r) if defined $headers{host};
     find_server($self, $r);
-    my ($merge) = inherited([ $self->{http}, $r->{server} ], 'merge_slashes');
+    # With http, nginx reads the address before it knows the name. So the default server decides
+    my ($merge) = inherited([ $self->{http}, $r->{scheme} eq 'https' ? $r->{server} : $r->{default} ], 'merge_slashes');
     ($r->{uri}, $r->{args}) = $rest =~ /^([^?]*)\??(.*)$/s;
     $r->{uri} = normal($r->{uri}, !$merge || $merge->{args}[0] ne 'off');
 

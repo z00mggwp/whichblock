@@ -11,7 +11,8 @@ require './whichblock';
 my ($nginx, $seed) = (@ARGV, 1);
 srand $seed;
 my $dir = tempdir(CLEANUP => 1);
-my ($port, $names_port, $back) = (18080, 18081, 18082);
+chmod 0755, $dir;
+my ($port, $names_port, $back) = map { 18000 + 3 * $seed + $_ } 0 .. 2;
 my (@lines, @servers);
 
 sub pick { return $_[ rand @_ ] }
