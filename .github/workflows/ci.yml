@@ -13,7 +13,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: prove t
+      - run: perl t/whichblock.t
         shell: bash
   nginx:
     strategy:

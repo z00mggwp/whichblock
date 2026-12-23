@@ -31,7 +31,7 @@ sub body {
     say_line(rewrite_rule()) if rand() < 0.15;
     say_line('if ($request_uri ~ ' . pick('b', 'q=1', '^/a') . ') { ' . pick('return 402;', 'set $x if;', rewrite_rule()) . ' }') if rand() < 0.1;
     my $do = rand;
-    my $regex = $kind =~ /^~/;
+    my $regex = $kind =~ /^~/ || $name =~ /^\@/;
     if ($do < 0.35) { say_line("proxy_pass http://127.0.0.1:$back" . ($regex ? '' : pick('', '/', '/x', '/x/', '/a/')) . ';') }
     elsif ($do < 0.4) { say_line("proxy_pass http://127.0.0.1:$back" . pick('$uri', '$request_uri', '/v$uri?$args', '') . '$no;') }
     elsif ($do < 0.5) { say_line('return ' . pick('200 "$uri|$args|$1"', '204', '302 /x$request_uri', '301 https://$host$uri$is_args$args') . ';') }
@@ -94,7 +94,7 @@ sub get {
         my %h = (code => $first =~ /^\S+ (\d+)/);
         while (defined(my $line = <$s>)) { $line =~ s/\r?\n$//; last if $line eq ''; $h{ lc $1 } = $2 if $line =~ /^(.*?): (.*)/ }
         my $body = '';
-        if (($h{'transfer-encoding'} // '') eq 'chunked') { while (my $size = hex(<$s> =~ s/\s//gr)) { read $s, my $part, $size; $body .= $part; <$s> } <$s> }
+        if (($h{'transfer-encoding'} // '') eq 'chunked') { while (my $size = hex(<$s> =~ s/\s//gr)) { my $part = ''; read $s, $part, $size; $body .= $part; <$s> } <$s> }
         else { read $s, $body, $h{'content-length'} // 0 if $h{code} != 204 }
         delete $open{$to} if ($h{connection} // '') eq 'close';
         return { %h, body => $body };
